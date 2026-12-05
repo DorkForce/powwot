@@ -1,0 +1,29 @@
+# BEGIN secfix-20261205 (security headers + deny rules; added 2026-12-05)
+# Re-running the secfix script replaces everything between BEGIN and END.
+Options -Indexes
+ServerSignature Off
+
+# Never serve PHP error logs, editor/backup leftovers, or dumps.
+<FilesMatch "^(error_log|php_errorlog)$">
+  Require all denied
+</FilesMatch>
+<FilesMatch "(\.(bak|old|orig|save|swp|tmp|log|sql|env|lock)(-[A-Za-z0-9_.-]+)?|\.php\.[A-Za-z0-9_.-]+|~)$">
+  Require all denied
+</FilesMatch>
+
+# Same header set as wReader and Perfine. The CSP allows only this origin; the one
+# inline script on the download page is allowed by its SHA-256 hash (computed from
+# the live file when this block was installed), so there is no 'unsafe-inline' for
+# scripts. If download/index.html's inline <script> ever changes, re-run the secfix
+# script (or update the hash) or the page's version/invite JavaScript stops running.
+<IfModule mod_headers.c>
+  Header always set Content-Security-Policy "default-src 'none'; script-src 'sha256-l4IpnmRIUDcHOfC1IabeLJrOIG3DO2FXMYkQ9qqcMWI='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'; upgrade-insecure-requests"
+  Header always set Strict-Transport-Security "max-age=31536000"
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set X-Frame-Options "DENY"
+  Header always set Referrer-Policy "no-referrer"
+  Header always set Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()"
+  Header always set Cross-Origin-Opener-Policy "same-origin"
+  Header always set Cross-Origin-Resource-Policy "same-origin"
+</IfModule>
+# END secfix-20261205

@@ -16,3 +16,21 @@ python3 server/tools/publish_release.py PATH/TO/Powwot-x.y.z-N-YYYYMMDD.apk \
 ```
 
 Upload `download/<apk>`, then `download/version.json` last so the app and page only see the new version once the APK is in place. Nothing in this folder is deployed automatically.
+
+## Security headers (`public/.htaccess`)
+
+Same header set as the other DorkForce sites (HSTS, CSP, nosniff, X-Frame-Options, Referrer-Policy, Permissions-Policy, COOP/CORP) plus deny rules
+for `error_log` and backup/dump copies. The CSP is `default-src 'none'` and allows only the SHA-256 hash of the download page's single inline
+`<script>`. If you edit that script in `download/index.html`, recompute the hash and update `script-src`, or the page's version info stops loading:
+
+```bash
+python3 - <<'PY'
+import re, hashlib, base64
+s = open('server/public/download/index.html', encoding='utf-8').read()
+for m in re.findall(r'<script>(.*?)</script>', s, re.S):
+    print("'sha256-" + base64.b64encode(hashlib.sha256(m.encode()).digest()).decode() + "'")
+PY
+```
+
+Merge the block into the live `/home/jkhgpbgg/powwot.dorkforce.com/.htaccess` (keep any rules already there) after backing it up.
+
