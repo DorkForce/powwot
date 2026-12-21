@@ -30,7 +30,8 @@ class StatusSnapshot {
 }
 
 class StatusStore {
-  static final SharedPreferencesAsync _p = SharedPreferencesAsync();
+  /// A new handle each call so the current platform store is used (including tests).
+  static SharedPreferencesAsync get _p => SharedPreferencesAsync();
 
   static Future<StatusSnapshot> read() async {
     final lc = await _p.getString('status.lastCheck');

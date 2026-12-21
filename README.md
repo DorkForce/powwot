@@ -18,7 +18,10 @@ A small Android app that watches an email mailbox for power-outage alerts from a
 keystore, `.env` file or `google-services.json`. You enter all mailbox settings on the
 phone. The password is stored only on the phone with `flutter_secure_storage`, which
 encrypts it with an Android Keystore key. It is excluded from Android backup and device
-transfer, and the app never logs it. `.gitignore` blocks `key.properties`, `*.jks`,
+transfer, and the app never logs it. Settings → **Export settings** leaves the password
+out of the JSON file unless you turn on **Include IMAP password**. That option writes
+the password in plain text into a file you choose; the repository still has no secrets.
+`.gitignore` blocks `key.properties`, `*.jks`,
 `*.keystore`, `local.properties`, `.env` and similar files.
 
 ## Install
@@ -52,6 +55,25 @@ uninstalled first.
 5. Tap **Save settings**, then tap **Test alarm** to hear the ramp. Dismiss it from the
    full-screen alert, the notification, or the app.
 6. On the main screen, turn on **Monitor mailbox**.
+
+## Backup before a reset
+
+Android backup is turned off for this app, because the password is tied to this phone's
+keystore. Before you reformat the phone, open **Settings → Backup & restore**:
+
+- **Export settings** opens the system file picker (Downloads, Google Drive, or another
+  app). The file is JSON (`schemaVersion: 1`) with the mailbox, folder, poll interval,
+  volume ramp, auto-stop window, alarm sound, and the volume and keep-awake switches.
+- **Include IMAP password** is off until you turn it on. The file is not encrypted, so
+  leave it off unless you need the password in the backup, and delete the file after you
+  restore. If you leave it off, enter the password again after import.
+- **Import settings** checks the file first. A damaged file, or one from a newer Powwot,
+  is rejected and the settings already on the phone stay as they are. A successful import
+  is applied immediately and the background checker reloads it.
+
+Subject phrases and alarm vibration are not settings. The app always matches
+`MySpool POWER OFF Alert` and `MySpool POWER ON Alert`, and it always vibrates while
+the alarm is ringing.
 
 On the first connection the app records every email already in the mailbox as a
 baseline, so old alerts never set off the alarm. It tracks message UIDs, never marks

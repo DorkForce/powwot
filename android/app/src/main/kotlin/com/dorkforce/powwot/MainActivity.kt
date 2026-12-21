@@ -6,13 +6,18 @@ import android.content.pm.PackageManager
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 
 class MainActivity : FlutterActivity() {
     private var pendingTonePick: MethodChannel.Result? = null
+    private var pendingFile: MethodChannel.Result? = null
+    private var pendingExportText: String? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -76,6 +81,7 @@ class MainActivity : FlutterActivity() {
                 }
                 "pickAlarmTone" -> {
                     pendingTonePick?.success(null)
+                    cancelPendingFile()
                     pendingTonePick = result
                     val current = call.argument<String>("current")
                     val i = Intent(RingtoneManager.ACTION_RINGTONE_PICKER)
@@ -89,6 +95,8 @@ class MainActivity : FlutterActivity() {
                     @Suppress("DEPRECATION")
                     startActivityForResult(i, REQ_TONE)
                 }
+                "saveSettingsDocument" -> startSaveSettings(call.argument<String>("name"), call.argument<String>("contents"), result)
+                "openSettingsDocument" -> startOpenSettings(result)
                 else -> result.notImplemented()
             }
         }
@@ -98,7 +106,14 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQ_TONE) return
+        when (requestCode) {
+            REQ_TONE -> finishTonePick(resultCode, data)
+            REQ_EXPORT -> finishExport(resultCode, data)
+            REQ_IMPORT -> finishImport(resultCode, data)
+        }
+    }
+
+    private fun finishTonePick(resultCode: Int, data: Intent?) {
         val r = pendingTonePick ?: return
         pendingTonePick = null
         if (resultCode != RESULT_OK || data == null) { r.success(null); return }
@@ -110,5 +125,143 @@ class MainActivity : FlutterActivity() {
         r.success(mapOf("uri" to uri.toString(), "title" to (title ?: "System tone")))
     }
 
-    companion object { private const val REQ_TONE = 7001 }
+    /** Storage Access Framework "save as". No storage permission required. */
+    private fun startSaveSettings(name: String?, contents: String?, result: MethodChannel.Result) {
+        pendingTonePick?.success(null)
+        pendingTonePick = null
+        cancelPendingFile()
+        if (contents == null) {
+            result.error("bad_args", "Missing backup contents.", null)
+            return
+        }
+        pendingFile = result
+        pendingExportText = contents
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/json"
+            putExtra(Intent.EXTRA_TITLE, if (name.isNullOrBlank()) "powwot-settings.json" else name)
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_EXPORT)
+        } catch (_: Exception) {
+            pendingFile = null
+            pendingExportText = null
+            result.error("unavailable", "Could not open the file picker.", null)
+        }
+    }
+
+    /** Storage Access Framework "open". No storage permission required. */
+    private fun startOpenSettings(result: MethodChannel.Result) {
+        pendingTonePick?.success(null)
+        pendingTonePick = null
+        cancelPendingFile()
+        pendingFile = result
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf("application/json", "text/json", "text/plain", "application/octet-stream"),
+            )
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_IMPORT)
+        } catch (_: Exception) {
+            pendingFile = null
+            result.error("unavailable", "Could not open the file picker.", null)
+        }
+    }
+
+    private fun finishExport(resultCode: Int, data: Intent?) {
+        val r = pendingFile ?: return
+        val text = pendingExportText
+        pendingFile = null
+        pendingExportText = null
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null || text == null) {
+            r.success(null)
+            return
+        }
+        try {
+            val stream = contentResolver.openOutputStream(uri)
+            if (stream == null) {
+                r.error("write_failed", "Could not save the backup.", null)
+                return
+            }
+            stream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+            val savedName = try {
+                displayName(uri)
+            } catch (_: Exception) {
+                "powwot-settings.json"
+            }
+            r.success(savedName)
+        } catch (_: Exception) {
+            r.error("write_failed", "Could not save the backup.", null)
+        }
+    }
+
+    private fun finishImport(resultCode: Int, data: Intent?) {
+        val r = pendingFile ?: return
+        pendingFile = null
+        pendingExportText = null
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null) {
+            r.success(null)
+            return
+        }
+        try {
+            val stream = contentResolver.openInputStream(uri)
+            if (stream == null) {
+                r.error("read_failed", "Could not read that file.", null)
+                return
+            }
+            val text = stream.use { String(readLimited(it, MAX_SETTINGS_BYTES), Charsets.UTF_8) }
+            r.success(text)
+        } catch (_: SettingsFileTooLargeException) {
+            r.error("too_large", "That file is too large to be a Powwot settings backup.", null)
+        } catch (_: Exception) {
+            r.error("read_failed", "Could not read that file.", null)
+        }
+    }
+
+    private fun cancelPendingFile() {
+        pendingFile?.success(null)
+        pendingFile = null
+        pendingExportText = null
+    }
+
+    private fun displayName(uri: Uri): String {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val name = cursor.getString(0)
+                if (!name.isNullOrBlank()) return name
+            }
+        }
+        return "powwot-settings.json"
+    }
+
+    private fun readLimited(input: InputStream, max: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > max) throw SettingsFileTooLargeException()
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private class SettingsFileTooLargeException : Exception()
+
+    companion object {
+        private const val REQ_TONE = 7001
+        private const val REQ_EXPORT = 7002
+        private const val REQ_IMPORT = 7003
+        private const val MAX_SETTINGS_BYTES = 1024 * 1024
+    }
 }

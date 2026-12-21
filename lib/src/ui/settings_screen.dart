@@ -4,14 +4,23 @@ import 'package:flutter/services.dart';
 import '../config.dart';
 import '../imap_checker.dart';
 import '../native.dart';
+import '../settings_backup.dart';
+import '../settings_documents.dart';
 import '../status_store.dart';
 import '../update_service.dart';
+import 'settings_backup_dialogs.dart';
 import 'update_dialog.dart';
 
 class SettingsScreen extends StatefulWidget {
   final UpdateService? updateService;
+  final PasswordStore? passwordStore;
+  final SettingsDocuments? documents;
 
-  const SettingsScreen({super.key, this.updateService});
+  /// Notifies the running monitor after settings are saved or restored.
+  /// Defaults to the native keep-awake pref and a config reload.
+  final Future<void> Function(AppConfig config)? applyRuntime;
+
+  const SettingsScreen({super.key, this.updateService, this.passwordStore, this.documents, this.applyRuntime});
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -25,6 +34,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _testing = false;
   String? _testResult;
   bool _testOk = false;
+  bool _skipPasswordValidation = false;
+
+  PasswordStore get _passwords => widget.passwordStore ?? const PasswordStore();
+  SettingsDocuments get _documents => widget.documents ?? const SettingsDocuments();
 
   final _host = TextEditingController();
   final _port = TextEditingController();
@@ -60,7 +73,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _load() async {
     final c = await AppConfig.load();
-    final has = await hasPassword();
+    final has = await _passwords.exists();
     setState(() {
       _cfg = c;
       _hasSavedPassword = has;
@@ -94,21 +107,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<String?> _effectivePassword() async =>
-      _pass.text.isNotEmpty ? _pass.text : await readPassword();
+      _pass.text.isNotEmpty ? _pass.text : await _passwords.load();
+
+  Future<void> _applyRuntime(AppConfig config) async {
+    final apply = widget.applyRuntime;
+    if (apply != null) {
+      await apply(config);
+      return;
+    }
+    await NativeApp.setKeepCpuAwake(config.keepCpuAwake);
+    await NativeApp.reloadConfig();
+  }
 
   Future<void> _save() async {
     if (!(_form.currentState?.validate() ?? false)) return;
     final c = _fromForm();
     await c.save();
     if (_pass.text.isNotEmpty) {
-      await writePassword(_pass.text);
+      await _passwords.store(_pass.text);
       _pass.clear();
     }
-    await NativeApp.setKeepCpuAwake(c.keepCpuAwake);
-    await NativeApp.reloadConfig();
+    await _applyRuntime(c);
     await StatusStore.log('Settings saved');
     if (!mounted) return;
-    final has = await hasPassword();
+    final has = await _passwords.exists();
     if (!mounted) return;
     setState(() {
       _cfg = c;
@@ -116,6 +138,139 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
     ScaffoldMessenger.of(context)
         .showSnackBar(const SnackBar(content: Text('Settings saved')));
+  }
+
+  /// Validates every field except the password, which is optional on export.
+  bool _validateForExport() {
+    _skipPasswordValidation = true;
+    final ok = _form.currentState?.validate() ?? false;
+    _skipPasswordValidation = false;
+    return ok;
+  }
+
+  Future<void> _exportSettings() async {
+    if (!_validateForExport()) {
+      await showSettingsNotice(
+        context,
+        title: "Couldn't export settings",
+        message: 'Fix the highlighted settings before exporting.',
+      );
+      return;
+    }
+    if (!mounted) return;
+    final canInclude = _pass.text.isNotEmpty || _hasSavedPassword;
+    final include = await showExportSettingsDialog(context, canIncludePassword: canInclude);
+    if (include == null || !mounted) return;
+    String? password;
+    if (include) {
+      password = _pass.text.isNotEmpty ? _pass.text : await _passwords.load();
+      if (!mounted) return;
+    }
+    final String json;
+    try {
+      json = SettingsBackup.encode(
+        config: _fromForm(),
+        includePassword: include,
+        password: password,
+        exportedAt: DateTime.now().toUtc(),
+      );
+    } on SettingsBackupException catch (e) {
+      if (!mounted) return;
+      await showSettingsNotice(context, title: "Couldn't export settings", message: e.message);
+      return;
+    }
+    final suggested = suggestedSettingsFileName(DateTime.now());
+    String? savedName;
+    try {
+      savedName = await _documents.saveFile(suggested, json);
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      await showSettingsNotice(
+        context,
+        title: "Couldn't export settings",
+        message: e.message ?? 'Could not save the backup.',
+      );
+      return;
+    }
+    if (savedName == null || !mounted) return;
+    try {
+      await StatusStore.log('Settings exported');
+    } catch (_) {}
+    if (!mounted) return;
+    await showSettingsNotice(
+      context,
+      title: 'Settings exported',
+      message: describeExportResult(fileName: savedName, includedPassword: include),
+    );
+  }
+
+  Future<void> _importSettings() async {
+    final String? raw;
+    try {
+      raw = await _documents.openFile();
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      await showSettingsNotice(
+        context,
+        title: "Couldn't import settings",
+        message: e.message ?? 'Could not read that file.',
+      );
+      return;
+    }
+    if (raw == null || !mounted) return;
+    final SettingsRestorePlan plan;
+    try {
+      plan = SettingsBackup.parse(raw);
+    } on SettingsBackupException catch (e) {
+      if (!mounted) return;
+      await showSettingsNotice(context, title: "Couldn't import settings", message: e.message);
+      return;
+    }
+    if (!mounted) return;
+    final confirmed = await showRestoreSettingsDialog(context, includesPassword: plan.includesPassword);
+    if (!confirmed || !mounted) return;
+    final hadPassword = await _passwords.exists();
+    if (!mounted) return;
+    try {
+      await persistRestoredSettings(
+        plan,
+        save: (config) => config.save(),
+        writePassword: _passwords.store,
+        onApplied: _applyRuntime,
+      );
+    } on SettingsBackupException catch (e) {
+      if (!mounted) return;
+      await showSettingsNotice(context, title: "Couldn't import settings", message: e.message);
+      return;
+    } catch (_) {
+      if (!mounted) return;
+      if (plan.includesPassword) _pass.clear();
+      await _load();
+      if (!mounted) return;
+      try {
+        await StatusStore.log('Settings restored, but the monitor could not be reloaded');
+      } catch (_) {}
+      if (!mounted) return;
+      await showSettingsNotice(
+        context,
+        title: 'Settings partly restored',
+        message:
+            'The backup was saved on this phone, but the monitor could not be updated. Toggle monitoring off and on so it picks up the restored settings.',
+      );
+      return;
+    }
+    try {
+      await StatusStore.log('Settings restored from backup');
+    } catch (_) {}
+    if (!mounted) return;
+    if (plan.includesPassword) _pass.clear();
+    await _load();
+    if (!mounted) return;
+    await showSettingsNotice(
+      context,
+      title: 'Settings restored',
+      message: describeRestoreSummary(plan, keptExistingPassword: !plan.includesPassword && hadPassword),
+    );
   }
 
   Future<void> _testConnection() async {
@@ -256,9 +411,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       setState(() => _showPassword = !_showPassword),
                 ),
               ),
-              validator: (v) => (!_hasSavedPassword && (v == null || v.isEmpty))
-                  ? 'Required'
-                  : null,
+              validator: (v) {
+                if (_skipPasswordValidation) return null;
+                return (!_hasSavedPassword && (v == null || v.isEmpty)) ? 'Required' : null;
+              },
             ),
             TextFormField(
               controller: _mailbox,
@@ -386,6 +542,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             const SizedBox(height: 24),
             FilledButton(onPressed: _save, child: const Text('Save settings')),
+            const SizedBox(height: 24),
+            Text('Backup & restore', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 4),
+            const Text(
+              'Save mailbox and alarm settings to a JSON file before a phone reset, then restore them afterwards. The IMAP password is included only if you opt in, and then it is stored in the file unencrypted.',
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  key: const Key('settings_export_button'),
+                  onPressed: _exportSettings,
+                  icon: const Icon(Icons.upload_file),
+                  label: const Text('Export settings'),
+                ),
+                OutlinedButton.icon(
+                  key: const Key('settings_import_button'),
+                  onPressed: _importSettings,
+                  icon: const Icon(Icons.file_open),
+                  label: const Text('Import settings'),
+                ),
+              ],
+            ),
             if (widget.updateService?.isSupported ?? false) ...[
               const SizedBox(height: 24),
               _UpdatesCard(service: widget.updateService!),
