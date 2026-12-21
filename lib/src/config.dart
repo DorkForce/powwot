@@ -63,7 +63,8 @@ class AppConfig {
 
   bool get hasServer => host.trim().isNotEmpty && username.trim().isNotEmpty;
 
-  static final SharedPreferencesAsync _prefs = SharedPreferencesAsync();
+  /// A new handle each call so the current platform store is used (including tests).
+  static SharedPreferencesAsync get _prefs => SharedPreferencesAsync();
 
   static Future<AppConfig> load() async {
     final p = _prefs;
@@ -118,3 +119,28 @@ Future<String?> readPassword() => secureStorage.read(key: _passwordKey);
 Future<void> writePassword(String value) => secureStorage.write(key: _passwordKey, value: value);
 
 Future<bool> hasPassword() async => (await readPassword())?.isNotEmpty ?? false;
+
+/// Password reads and writes. Production uses the keystore-backed functions above.
+/// Tests can pass their own callbacks.
+class PasswordStore {
+  const PasswordStore({this.read, this.write, this.has});
+
+  final Future<String?> Function()? read;
+  final Future<void> Function(String value)? write;
+  final Future<bool> Function()? has;
+
+  Future<String?> load() {
+    final read = this.read;
+    return read != null ? read() : readPassword();
+  }
+
+  Future<void> store(String value) {
+    final write = this.write;
+    return write != null ? write(value) : writePassword(value);
+  }
+
+  Future<bool> exists() {
+    final has = this.has;
+    return has != null ? has() : hasPassword();
+  }
+}

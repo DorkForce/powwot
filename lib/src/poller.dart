@@ -49,6 +49,11 @@ class Poller {
     String? password;
     try {
       cfg = await AppConfig.load();
+      // Re-apply on every check, including a reload after settings are imported,
+      // so the running service picks up keep-awake without a process restart.
+      try {
+        await _svc.invokeMethod('setKeepCpuAwake', {'value': cfg.keepCpuAwake});
+      } catch (_) {}
       final interval = Duration(seconds: cfg.pollSeconds.clamp(15, 3600));
       password = await readPassword();
       if (!cfg.hasServer || password == null || password.isEmpty) {
